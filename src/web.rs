@@ -1,12 +1,16 @@
 //! axum routes: a small dashboard, the feeds, OPML, the JSON API and health.
 
-use crate::core::{Lane, SourceState};
+use crate::core::{DiscoveryKind, Lane, SourceState};
+use crate::discover::Registry;
 use crate::feed;
+use crate::fetch::Fetcher;
+use crate::forms::SourceForm;
+use crate::preview::{self, Preview, PreviewRequest};
 use crate::release::BackfillPolicy;
-use crate::store::{Source, Store};
-use axum::extract::{Path, State};
+use crate::store::{Source, SourceSpec, Store};
+use axum::extract::{Form, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -17,17 +21,46 @@ pub struct App {
     pub store: Store,
     pub base_url: String,
     pub admin_password: Option<String>,
+    pub fetcher: Fetcher,
+    pub registry: Arc<Registry>,
 }
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(dashboard))
+        .route("/add", get(add_page))
         .route("/healthz", get(|| async { "ok" }))
         .route("/opml", get(opml))
         .route("/feeds/{file}", get(feed_xml))
-        .route("/api/sources", get(api_sources))
+        .route("/static/htmx.min.js", get(htmx_js))
+        // The form posts here and gets HTML back, so htmx can swap it in.
+        .route("/ui/preview", post(ui_preview))
+        .route("/ui/sources", post(ui_create))
+        .route("/ui/sources/{id}/{action}", post(ui_action))
+        .route("/api/preview", post(api_preview))
+        .route("/api/sources", get(api_sources).post(api_create))
+        .route(
+            "/api/sources/{id}",
+            get(api_get).patch(api_patch).delete(api_delete),
+        )
         .route("/api/sources/{id}/{action}", post(api_action))
         .with_state(app)
+}
+
+/// htmx is vendored rather than loaded from a CDN, so the UI works on a LAN
+/// with no internet and never calls out to a third party.
+async fn htmx_js() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=604800"),
+        ],
+        include_str!("../static/htmx.min.js"),
+    )
+        .into_response()
 }
 
 /// Checks HTTP basic auth, which is off until `BACKFEED_ADMIN_PASSWORD` is set.
@@ -212,20 +245,175 @@ async fn api_sources(State(app): State<Arc<App>>, headers: HeaderMap) -> Respons
     Json(out).into_response()
 }
 
-async fn api_action(
+/// Resolves a source's discovery kind, detecting it when the caller said `auto`.
+async fn kind_for(app: &App, spec: &SourceSpec) -> Result<DiscoveryKind, String> {
+    match &spec.discovery_kind {
+        Some(k) if !k.is_empty() && k != "auto" => {
+            DiscoveryKind::parse(k).map_err(|e| e.to_string())
+        }
+        _ => {
+            let url = url::Url::parse(&spec.url).map_err(|e| format!("bad URL: {e}"))?;
+            Ok(crate::discover::detect(&app.fetcher, &url).await)
+        }
+    }
+}
+
+/// Creates the source and queues its first crawl.
+async fn create_source(app: &App, spec: &SourceSpec) -> Result<i64, String> {
+    let url = url::Url::parse(&spec.url).map_err(|e| format!("bad URL: {e}"))?;
+    if app
+        .store
+        .source_by_slug(&spec.slug)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err(format!(
+            "the slug `{}` is taken, and a slug is in the feed URL",
+            spec.slug
+        ));
+    }
+    let kind = kind_for(app, spec).await?;
+    let id = app
+        .store
+        .upsert_source(spec, kind)
+        .await
+        .map_err(|e| e.to_string())?;
+    app.store
+        .enqueue(
+            id,
+            "discover",
+            serde_json::json!({}),
+            url.host_str().unwrap_or_default(),
+            Utc::now(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    tracing::info!(slug = %spec.slug, kind = %kind, "source added, queuing discovery");
+    Ok(id)
+}
+
+async fn api_preview(
     State(app): State<Arc<App>>,
-    Path((id, action)): Path<(i64, String)>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewRequest>,
+) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    match preview::run(&app.fetcher, &app.registry, &req).await {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_create(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(mut spec): Json<SourceSpec>,
+) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    if spec.slug.trim().is_empty() {
+        let taken = app.store.slugs().await.unwrap_or_default();
+        spec.slug = crate::slug::generate(&spec.name, &taken);
+    }
+    match create_source(&app, &spec).await {
+        Ok(id) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "slug": spec.slug })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_get(State(app): State<Arc<App>>, Path(id): Path<i64>, headers: HeaderMap) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    match app.store.source(id).await {
+        Ok(Some(s)) => Json(view_of(&app, &s).await).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no such source").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_patch(
+    State(app): State<Arc<App>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(spec): Json<SourceSpec>,
+) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    let Ok(Some(existing)) = app.store.source(id).await else {
+        return (StatusCode::NOT_FOUND, "no such source").into_response();
+    };
+    // A slug collision with a different source would break that source's feed.
+    if spec.slug != existing.slug {
+        if let Ok(Some(other)) = app.store.source_by_slug(&spec.slug).await {
+            if other.id != id {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "error": format!("the slug `{}` is taken", spec.slug) })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let kind = match kind_for(&app, &spec).await {
+        Ok(k) => k,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    match app.store.update_source(id, &spec, kind).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_delete(
+    State(app): State<Arc<App>>,
+    Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Response {
     if !authorized(&app, &headers) {
         return unauthorized();
     }
-    let Ok(Some(source)) = app.store.source(id).await else {
-        return (StatusCode::NOT_FOUND, "no such source").into_response();
-    };
+    match app.store.delete_source(id).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "no such source").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// The five source actions, shared by the JSON API and the dashboard buttons.
+async fn run_action(app: &App, id: i64, action: &str) -> Result<(), (StatusCode, String)> {
+    let source = app
+        .store
+        .source(id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "no such source".to_string()))?;
     let host = source.url.host_str().unwrap_or_default().to_string();
 
-    let outcome = match action.as_str() {
+    let outcome = match action {
         "pause" => app.store.set_state(id, SourceState::Paused).await,
         "resume" => app.store.set_state(id, SourceState::Active).await,
         "recrawl" => {
@@ -237,14 +425,24 @@ async fn api_action(
         "release-now" => crate::release::tick(&app.store, Utc::now())
             .await
             .map(|_| ()),
-        other => {
-            return (StatusCode::BAD_REQUEST, format!("unknown action `{other}`")).into_response()
-        }
+        other => return Err((StatusCode::BAD_REQUEST, format!("unknown action `{other}`"))),
     };
+    outcome.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
 
-    match outcome {
+async fn api_action(
+    State(app): State<Arc<App>>,
+    Path((id, action)): Path<(i64, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    match run_action(&app, id, &action).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err((code, message)) => {
+            (code, Json(serde_json::json!({ "error": message }))).into_response()
+        }
     }
 }
 
@@ -252,14 +450,34 @@ async fn api_action(
 
 const STYLE: &str = r#"
 :root { color-scheme: light dark; --edge: color-mix(in srgb, currentColor 18%, transparent); }
-body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 48rem; padding: 1.5rem; }
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 52rem; padding: 1.5rem; }
 h1 { font-size: 1.3rem; }
+h1 a { color: inherit; text-decoration: none; }
 .card { border: 1px solid var(--edge); border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
 .card h2 { font-size: 1.05rem; margin: 0 0 .25rem; }
-.meta { font-size: .85rem; opacity: .75; }
+.meta { font-size: .85rem; opacity: .75; font-weight: normal; }
 .badge { font-size: .75rem; border: 1px solid var(--edge); border-radius: 999px; padding: .1rem .5rem; }
+.badge.warn { border-color: #c0392b; color: #c0392b; }
 .err { color: #c0392b; }
-input { width: 100%; font: inherit; padding: .3rem; border: 1px solid var(--edge); border-radius: 4px; background: transparent; color: inherit; }
+label { display: block; margin: .6rem 0; font-weight: 600; font-size: .9rem; }
+label.row { font-weight: normal; display: flex; gap: .4rem; align-items: center; }
+input, select, textarea { width: 100%; font: inherit; padding: .35rem; border: 1px solid var(--edge);
+  border-radius: 4px; background: transparent; color: inherit; font-weight: normal; }
+label.row input { width: auto; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0 1rem; }
+button { font: inherit; padding: .4rem .9rem; border-radius: 6px; border: 1px solid var(--edge);
+  background: transparent; color: inherit; cursor: pointer; }
+button:hover { border-color: currentColor; }
+form.inline { display: inline; }
+.actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .6rem; }
+table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+td { border-top: 1px solid var(--edge); padding: .35rem .4rem; vertical-align: top; }
+summary { cursor: pointer; font-weight: 600; }
+.article { border-top: 1px solid var(--edge); margin-top: .6rem; padding-top: .6rem;
+  max-height: 24rem; overflow-y: auto; }
+.article img { max-width: 100%; height: auto; }
+.htmx-indicator { opacity: 0; }
+.htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; }
 "#;
 
 async fn dashboard(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -280,6 +498,23 @@ async fn dashboard(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
             .last_error
             .map(|e| format!(r#"<p class="meta err">{}</p>"#, html_escape(&e)))
             .unwrap_or_default();
+        let pause_or_resume = if v.state == "paused" {
+            ("resume", "Resume")
+        } else {
+            ("pause", "Pause")
+        };
+        let mut buttons = String::new();
+        for (action, label) in [
+            pause_or_resume,
+            ("release-now", "Release now"),
+            ("recrawl", "Re-crawl"),
+            ("reset", "Reset"),
+        ] {
+            buttons.push_str(&format!(
+                r#"<form class="inline" method="post" action="/ui/sources/{id}/{action}"><button>{label}</button></form>"#,
+                id = v.id,
+            ));
+        }
         cards.push_str(&format!(
             r#"<div class="card">
   <h2>{name} <span class="badge">{state}</span> <span class="badge">{kind}</span></h2>
@@ -287,6 +522,7 @@ async fn dashboard(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
   <p class="meta">{filtered} filtered &middot; {failed} failed</p>
   <input value="{feed}" readonly onclick="this.select()">
   {error}
+  <div class="actions">{buttons}</div>
 </div>"#,
             name = html_escape(&v.name),
             state = v.state,
@@ -298,7 +534,7 @@ async fn dashboard(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
     }
     if sources.is_empty() {
         cards.push_str(
-            r#"<p class="meta">No sources yet. Add one to <code>sources.toml</code> in the data directory and restart.</p>"#,
+            r#"<p class="meta">No sources yet. Add one, or put it in <code>sources.toml</code> in the data directory and restart.</p>"#,
         );
     }
 
@@ -306,11 +542,279 @@ async fn dashboard(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Backfeed</title><style>{STYLE}</style></head>
-<body><h1>Backfeed</h1>{cards}
+<body><h1>Backfeed</h1>
+<p><a href="/add"><button type="button">Add a source</button></a></p>
+{cards}
 <p class="meta"><a href="/opml">OPML</a> &middot; <a href="/api/sources">API</a></p>
 </body></html>"#
     );
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
+}
+
+// ----------------------------------------------------------- add-source page
+
+/// Renders the preview as the fragment htmx swaps into the page.
+fn preview_fragment(p: &Preview) -> String {
+    let mut rows = String::new();
+    for c in &p.candidates {
+        let date = c
+            .published_at
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "no date".into());
+        let title = c
+            .title
+            .clone()
+            .unwrap_or_else(|| "(title comes from the page)".into());
+        let badge = match c.verdict.as_str() {
+            "keep" => String::new(),
+            other => format!(
+                r#" <span class="badge warn">{}{}</span>"#,
+                html_escape(other),
+                c.reason
+                    .as_deref()
+                    .map(|r| format!(": {}", html_escape(r)))
+                    .unwrap_or_default()
+            ),
+        };
+        rows.push_str(&format!(
+            r#"<tr><td class="meta">{date}</td><td>{}{badge}<br><span class="meta">{}</span></td></tr>"#,
+            html_escape(&title),
+            html_escape(&c.url),
+        ));
+    }
+    if p.candidates.is_empty() {
+        rows.push_str(
+            r#"<tr><td colspan="2">Nothing found. Try the other strategy, or set a link selector.</td></tr>"#,
+        );
+    }
+
+    let found = if p.capped {
+        format!("{}+ items found", p.found)
+    } else {
+        format!("{} items found", p.found)
+    };
+
+    let article = match (&p.article, &p.article_error) {
+        (Some(a), _) => format!(
+            r#"<h3>{}</h3>
+<p class="meta">{} words{}{}</p>
+<div class="article">{}</div>"#,
+            html_escape(a.title.as_deref().unwrap_or("Untitled")),
+            a.word_count,
+            a.published_at
+                .map(|d| format!(" &middot; {}", d.format("%-d %b %Y")))
+                .unwrap_or_default(),
+            a.author
+                .as_deref()
+                .map(|x| format!(" &middot; {}", html_escape(x)))
+                .unwrap_or_default(),
+            a.content_html,
+        ),
+        (None, Some(e)) => format!(
+            r#"<p class="err">No article rendered: {}</p>"#,
+            html_escape(e)
+        ),
+        (None, None) => String::new(),
+    };
+
+    format!(
+        r#"<div class="card">
+  <p><span class="badge">{kind}</span> <span class="meta">{found}</span></p>
+  <table>{rows}</table>
+</div>
+<div class="card">{article}</div>"#,
+        kind = html_escape(&p.detected_kind),
+    )
+}
+
+async fn ui_preview(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(form): Form<SourceForm>,
+) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    let body = match form.to_preview_request() {
+        Err(e) => format!(
+            r#"<div class="card err">{}</div>"#,
+            html_escape(&e.to_string())
+        ),
+        Ok(req) => match preview::run(&app.fetcher, &app.registry, &req).await {
+            Ok(p) => preview_fragment(&p),
+            Err(e) => format!(
+                r#"<div class="card err">{}</div>"#,
+                html_escape(&e.to_string())
+            ),
+        },
+    };
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
+}
+
+async fn ui_create(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(form): Form<SourceForm>,
+) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    let taken = app.store.slugs().await.unwrap_or_default();
+    let spec = match form.to_spec(&taken) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                format!(
+                    r#"<div class="card err">{}</div>"#,
+                    html_escape(&e.to_string())
+                ),
+            )
+                .into_response()
+        }
+    };
+    match create_source(&app, &spec).await {
+        // htmx follows this header, so the browser lands on the dashboard.
+        Ok(_) => ([("HX-Redirect", "/")], "created").into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            format!(r#"<div class="card err">{}</div>"#, html_escape(&e)),
+        )
+            .into_response(),
+    }
+}
+
+/// The dashboard buttons post here and the browser returns to the dashboard.
+async fn ui_action(
+    State(app): State<Arc<App>>,
+    Path((id, action)): Path<(i64, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    let response = run_action(&app, id, &action).await;
+    match response {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err((code, message)) => (code, message).into_response(),
+    }
+}
+
+const ADD_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Add a source · Backfeed</title><style>__STYLE__</style>
+<script src="/static/htmx.min.js"></script></head>
+<body>
+<h1><a href="/">Backfeed</a> &rsaquo; Add a source</h1>
+
+<form id="src" hx-post="/ui/sources" hx-target="#result" hx-swap="innerHTML">
+  <div class="card">
+    <label>Site section URL
+      <input name="url" type="url" required placeholder="https://magic.wizards.com/en/news/magic-story">
+    </label>
+    <label>Name
+      <input name="name" required placeholder="MTG Story Archive">
+    </label>
+    <label>Slug <span class="meta">in the feed URL, generated from the name when blank</span>
+      <input name="slug" placeholder="mtg-story">
+    </label>
+    <label>Strategy
+      <select name="discovery_kind">
+        <option value="auto">auto: sitemap, then listing</option>
+        <option value="sitemap">sitemap</option>
+        <option value="listing">listing</option>
+      </select>
+    </label>
+    <label>Path prefix <span class="meta">set this, or index and tag pages arrive as articles</span>
+      <input name="path_prefix" placeholder="/en/news/magic-story">
+    </label>
+    <button type="button" hx-post="/ui/preview" hx-include="#src" hx-target="#preview"
+            hx-swap="innerHTML" hx-indicator="#spin">Preview</button>
+    <span id="spin" class="htmx-indicator meta">crawling, this is rate limited&hellip;</span>
+  </div>
+
+  <details class="card">
+    <summary>Advanced</summary>
+    <p class="meta">Each change re-runs the preview when you press it again.</p>
+    <div class="grid">
+      <label>link_selector<input name="link_selector" placeholder="a.story-link"></label>
+      <label>next_selector<input name="next_selector" placeholder="a.next"></label>
+      <label>content_selector<input name="content_selector" placeholder=".article-body"></label>
+      <label>title_selector<input name="title_selector"></label>
+      <label>date_selector<input name="date_selector"></label>
+      <label>series_selector<input name="series_selector"></label>
+      <label>max_articles<input name="max_articles" placeholder="5000"></label>
+      <label>max_pages<input name="max_pages" placeholder="500"></label>
+      <label>rate_limit_ms<input name="rate_limit_ms" placeholder="3000"></label>
+      <label>min_words<input name="min_words" placeholder="250"></label>
+      <label>page_param<input name="page_param" placeholder="page"></label>
+      <label>pdf_mode
+        <select name="pdf_mode"><option value="link">link</option><option value="block">block</option></select>
+      </label>
+    </div>
+    <label>remove_selectors <span class="meta">one per line, added to the defaults</span>
+      <textarea name="remove_selectors" rows="2"></textarea></label>
+    <label>blocked_domains <span class="meta">one per line, added to the global list</span>
+      <textarea name="blocked_domains" rows="2"></textarea></label>
+    <label>allowed_domains <span class="meta">these beat the blocklist</span>
+      <textarea name="allowed_domains" rows="2"></textarea></label>
+    <label>title_exclude <span class="meta">drop titles containing these</span>
+      <textarea name="title_exclude" rows="2"></textarea></label>
+    <label class="row"><input type="checkbox" name="obey_robots" checked> obey robots.txt</label>
+  </details>
+
+  <div class="card">
+    <strong>Release</strong>
+    <div class="grid">
+      <label>backfill
+        <select name="backfill_mode">
+          <option value="full">full</option><option value="recent">recent</option><option value="none">none</option>
+        </select>
+      </label>
+      <label>items_per_release<input name="items_per_release" placeholder="1"></label>
+      <label>schedule<input name="schedule" placeholder="daily 07:00"></label>
+      <label>order
+        <select name="order">
+          <option value="oldest_first">oldest first</option>
+          <option value="newest_first">newest first</option>
+          <option value="random">random</option>
+          <option value="series_then_date">series then date</option>
+        </select>
+      </label>
+      <label>new items
+        <select name="new_items">
+          <option value="immediate">immediate</option><option value="digest">digest</option>
+          <option value="append">append</option><option value="ignore">ignore</option>
+        </select>
+      </label>
+      <label>poll_interval_min<input name="poll_interval_min" placeholder="360"></label>
+      <label>timezone<input name="timezone" placeholder="America/Chicago"></label>
+      <label>feed_window<input name="feed_window" placeholder="30"></label>
+    </div>
+    <label class="row"><input type="checkbox" name="catch_up"> catch up on missed releases</label>
+  </div>
+
+  <div class="card">
+    <button type="submit">Save and start crawling</button>
+    <span class="meta">Discovery starts right away.</span>
+  </div>
+</form>
+
+<div id="result"></div>
+<div id="preview"></div>
+</body></html>"##;
+
+async fn add_page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authorized(&app, &headers) {
+        return unauthorized();
+    }
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        ADD_PAGE.replace("__STYLE__", STYLE),
+    )
+        .into_response()
 }
 
 fn html_escape(s: &str) -> String {

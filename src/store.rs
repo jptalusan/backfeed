@@ -291,6 +291,60 @@ impl Store {
         Ok(id)
     }
 
+    /// Updates a source's settings in place, keeping its cutoff, guid epoch and
+    /// articles. The slug is part of the feed URL, so it changes only when asked.
+    pub async fn update_source(
+        &self,
+        id: SourceId,
+        spec: &SourceSpec,
+        kind: DiscoveryKind,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"UPDATE sources SET
+                 slug = ?, name = ?, url = ?, discovery_kind = ?, discovery_cfg = ?,
+                 selectors = ?, filter_cfg = ?, backfill_cfg = ?, fresh_cfg = ?,
+                 timezone = ?, feed_window = ?, poll_interval_min = ?, updated_at = ?
+               WHERE id = ?"#,
+        )
+        .bind(&spec.slug)
+        .bind(&spec.name)
+        .bind(&spec.url)
+        .bind(kind.as_str())
+        .bind(serde_json::to_string(&spec.discovery)?)
+        .bind(serde_json::to_string(&spec.selectors)?)
+        .bind(serde_json::to_string(&spec.filters)?)
+        .bind(serde_json::to_string(&spec.backfill)?)
+        .bind(serde_json::to_string(&spec.fresh)?)
+        .bind(
+            spec.timezone
+                .clone()
+                .unwrap_or_else(|| "America/Chicago".into()),
+        )
+        .bind(spec.feed_window.unwrap_or(30))
+        .bind(spec.poll_interval_min.unwrap_or(360))
+        .bind(now_text())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a source with its articles, releases and jobs.
+    pub async fn delete_source(&self, id: SourceId) -> Result<bool> {
+        let r = sqlx::query("DELETE FROM sources WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    /// The slugs already taken, so a generated one can avoid them.
+    pub async fn slugs(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT slug FROM sources")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     pub async fn set_state(&self, id: SourceId, state: SourceState) -> Result<()> {
         sqlx::query("UPDATE sources SET state = ?, updated_at = ? WHERE id = ?")
             .bind(state.as_str())

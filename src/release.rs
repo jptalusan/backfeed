@@ -41,6 +41,50 @@ fn local_to_utc(tz: Tz, date: chrono::NaiveDate, time: NaiveTime) -> Option<Date
         .map(|d| d.with_timezone(&Utc))
 }
 
+/// How many scheduled fire times fall in `(since, now]`. One when nothing was
+/// missed, more when the server was down across several of them.
+fn missed_fires(
+    now: DateTime<Utc>,
+    tz: Tz,
+    schedule: Schedule,
+    since: Option<DateTime<Utc>>,
+) -> usize {
+    let Some(since) = since else { return 1 };
+    match schedule {
+        Schedule::EveryHours(hours) => {
+            let elapsed = (now - since).num_hours();
+            (elapsed / hours.max(1)).max(1) as usize
+        }
+        Schedule::DailyAt { .. } | Schedule::WeekdaysAt { .. } => {
+            let Some(time) = schedule.time_of_day() else {
+                return 1;
+            };
+            let local_now = now.with_timezone(&tz);
+            let mut fires = 0usize;
+            // A year of days is plenty, and it bounds the walk.
+            for back in 0..366 {
+                let date = (local_now - Duration::days(back)).date_naive();
+                if matches!(schedule, Schedule::WeekdaysAt { .. })
+                    && matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
+                {
+                    continue;
+                }
+                let Some(fire) = local_to_utc(tz, date, time) else {
+                    continue;
+                };
+                if fire > now {
+                    continue;
+                }
+                if fire <= since {
+                    break;
+                }
+                fires += 1;
+            }
+            fires.max(1)
+        }
+    }
+}
+
 // ------------------------------------------------------------ backfill lane
 
 pub struct BackfillPolicy {
@@ -66,7 +110,7 @@ impl ReleasePolicy for BackfillPolicy {
         }
     }
 
-    fn pick(&self, queue: &[QueuedArticle], _state: &LaneState) -> Vec<ArticleId> {
+    fn pick(&self, queue: &[QueuedArticle], state: &LaneState) -> Vec<ArticleId> {
         let mut items: Vec<&QueuedArticle> = queue.iter().collect();
         match self.cfg.order {
             ReleaseOrder::OldestFirst => {
@@ -97,11 +141,20 @@ impl ReleasePolicy for BackfillPolicy {
         if let Some(start) = self.cfg.start_from_date {
             items.retain(|a| a.published_at.map(|p| p >= start).unwrap_or(true));
         }
-        items
-            .into_iter()
-            .take(self.cfg.items_per_release.max(1))
-            .map(|a| a.id)
-            .collect()
+        // With catch_up off a missed window still releases one batch. With it on
+        // every window missed while the server was down releases its batch.
+        let batches = if self.cfg.catch_up {
+            missed_fires(
+                state.now,
+                state.timezone,
+                self.cfg.schedule,
+                state.last_released_at,
+            )
+        } else {
+            1
+        };
+        let take = self.cfg.items_per_release.max(1).saturating_mul(batches);
+        items.into_iter().take(take).map(|a| a.id).collect()
     }
 }
 
@@ -210,6 +263,7 @@ async fn tick_source(store: &Store, source: &Source, now: DateTime<Utc>) -> Resu
             lane,
             last_released_at: store.last_release(source.id, lane).await?,
             timezone: source.timezone,
+            now,
         };
         if !policy.due(now, &state) {
             continue;
@@ -262,10 +316,15 @@ mod tests {
     }
 
     fn state(lane: Lane, last: Option<&str>) -> LaneState {
+        state_at(lane, last, "2026-06-10T12:00:00Z")
+    }
+
+    fn state_at(lane: Lane, last: Option<&str>, now: &str) -> LaneState {
         LaneState {
             lane,
             last_released_at: last.map(at),
             timezone: chicago(),
+            now: at(now),
         }
     }
 
@@ -314,6 +373,33 @@ mod tests {
         let s = state(Lane::Backfill, Some("2026-06-03T12:00:00Z"));
         assert!(p.due(at("2026-06-10T12:00:00Z"), &s));
         assert_eq!(p.pick(&queue(10), &s).len(), 1);
+    }
+
+    #[test]
+    fn catch_up_releases_every_missed_batch() {
+        let p = BackfillPolicy {
+            cfg: BackfillCfg {
+                items_per_release: 2,
+                catch_up: true,
+                ..Default::default()
+            },
+        };
+        // Down for a week at 2 per day, so seven windows are owed.
+        let s = state_at(
+            Lane::Backfill,
+            Some("2026-06-03T12:00:00Z"),
+            "2026-06-10T12:00:00Z",
+        );
+        assert!(p.due(at("2026-06-10T12:00:00Z"), &s));
+        assert_eq!(p.pick(&queue(40), &s).len(), 14);
+
+        // Nothing missed, so it is one batch either way.
+        let caught_up = state_at(
+            Lane::Backfill,
+            Some("2026-06-09T12:00:00Z"),
+            "2026-06-10T12:00:00Z",
+        );
+        assert_eq!(p.pick(&queue(40), &caught_up).len(), 2);
     }
 
     #[test]

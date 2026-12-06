@@ -12,7 +12,10 @@ mod extract;
 mod feed;
 mod fetch;
 mod filter;
+mod forms;
+mod preview;
 mod release;
+mod slug;
 mod store;
 mod urls;
 mod web;
@@ -194,6 +197,8 @@ async fn main() -> Result<()> {
         store: store.clone(),
         base_url: cfg.base_url.clone(),
         admin_password: cfg.admin_password.clone(),
+        fetcher: fetcher.clone(),
+        registry: worker.registry.clone(),
     });
     let listener = tokio::net::TcpListener::bind(&cfg.bind)
         .await

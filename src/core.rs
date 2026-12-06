@@ -515,6 +515,8 @@ pub struct LaneState {
     pub lane: Lane,
     pub last_released_at: Option<DateTime<Utc>>,
     pub timezone: chrono_tz::Tz,
+    /// The tick's clock, so a policy never reads the wall clock itself.
+    pub now: DateTime<Utc>,
 }
 
 /// Decides which queued articles to release at a tick.
