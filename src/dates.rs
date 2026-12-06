@@ -9,6 +9,15 @@ const NAIVE_FORMATS: &[&str] = &[
     "%Y/%m/%d %H:%M:%S",
 ];
 
+/// Offsets that are not quite RFC 3339, such as `2026-09-10T08:00-07:00`
+/// (no seconds) or a `+0000` with no colon.
+const OFFSET_FORMATS: &[&str] = &[
+    "%Y-%m-%dT%H:%M:%S%#z",
+    "%Y-%m-%dT%H:%M%#z",
+    "%Y-%m-%dT%H:%M:%S%.f%#z",
+    "%Y-%m-%d %H:%M:%S%#z",
+];
+
 const DATE_FORMATS: &[&str] = &[
     "%Y-%m-%d",
     "%Y/%m/%d",
@@ -31,6 +40,11 @@ pub fn parse(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc2822(s) {
         return Some(dt.with_timezone(&Utc));
     }
+    for f in OFFSET_FORMATS {
+        if let Ok(dt) = DateTime::parse_from_str(s, f) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
     for f in NAIVE_FORMATS {
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, f) {
             return Some(Utc.from_utc_datetime(&dt));
@@ -40,10 +54,6 @@ pub fn parse(raw: &str) -> Option<DateTime<Utc>> {
         if let Ok(d) = NaiveDate::parse_from_str(s, f) {
             return Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?));
         }
-    }
-    // A bare `2019-03-14T12:00:00+0000` style offset with no colon.
-    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%z") {
-        return Some(dt.with_timezone(&Utc));
     }
     None
 }
@@ -66,6 +76,9 @@ mod tests {
             "March 14, 2019",
             "Mar 14, 2019",
             "2019-03-14T09:30:00+0000",
+            // JSON-LD on magic.wizards.com drops the seconds.
+            "2019-03-14T09:30-00:00",
+            "2019-03-14T09:30:00.558Z",
         ];
         for c in cases {
             let got = parse(c).unwrap_or_else(|| panic!("failed to parse {c}"));

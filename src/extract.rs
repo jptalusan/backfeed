@@ -88,10 +88,12 @@ fn published_at(doc: &Html, overrides: &SelectorOverrides) -> Option<DateTime<Ut
     if let Some(d) = jsonld_date(doc) {
         return Some(d);
     }
-    let s = sel("time[datetime]")?;
-    doc.select(&s)
-        .filter_map(|e| e.attr("datetime"))
-        .find_map(dates::parse)
+    let s = sel("time")?;
+    doc.select(&s).find_map(|e| {
+        e.attr("datetime")
+            .and_then(dates::parse)
+            .or_else(|| dates::parse(&text_of(e)))
+    })
 }
 
 /// Walks every JSON-LD block looking for a `datePublished`.
