@@ -1,18 +1,44 @@
+# Dockge stack for Backfeed. Change the two marked lines and deploy.
+#
+# The image runs as the distroless `nonroot` user, UID 65532, and /data is the
+# only path it writes. A host directory that UID cannot write is the usual
+# first failure, and it shows up as a database error on startup. Either run
+# this once on the host:
+#
+#     mkdir -p /mnt/<pool>/apps/backfeed
+#     chown -R 65532:65532 /mnt/<pool>/apps/backfeed
+#
+# or uncomment the `user:` line below to run as your own UID instead.
+
 services:
   backfeed:
     image: ghcr.io/jptalusan/backfeed:latest
     container_name: backfeed
     restart: unless-stopped
+    # user: "3000:3000"            # your UID:GID, instead of chowning /data
     ports:
-      - "8095:8080"          # UI from the LAN
+      - "8095:8080"                # CHANGE IF 8095 IS TAKEN
     volumes:
-      - /mnt/<pool>/apps/backfeed:/data
+      - /mnt/<pool>/apps/backfeed:/data   # CHANGE <pool>
     environment:
       - TZ=America/Chicago
-      - BACKFEED_BASE_URL=http://backfeed:8080
-      - BACKFEED_ADMIN_PASSWORD=        # optional, turns on basic auth
+      # Every feed URL the UI copies and the OPML export uses is built from
+      # this. The host IP works from a phone browser and from the FreshRSS
+      # container, so it is the safer choice of the two.
+      - BACKFEED_BASE_URL=http://10.0.0.161:8095
+      # Leave empty for no password. Anyone who can reach the port can add a
+      # source and make the server fetch any URL it can reach, so set this if
+      # the port is not strictly LAN-only.
+      - BACKFEED_ADMIN_PASSWORD=
+      - BACKFEED_RATE_LIMIT_MS=3000       # one request per host per 3s
+      - BACKFEED_MAX_PARALLEL_HOSTS=4
       - RUST_LOG=info
+    # Joining the FreshRSS network lets FreshRSS poll http://backfeed:8080
+    # without leaving Docker. Delete both network blocks to skip it and use
+    # the host IP instead, which also works.
     networks: [freshrss_net]
+
 networks:
   freshrss_net:
-    external: true           # the network the FreshRSS stack already uses
+    name: freshrss_default       # CHANGE to the real network name
+    external: true

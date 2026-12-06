@@ -7,6 +7,9 @@ RUN rustup target add x86_64-unknown-linux-musl
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
+# static/ holds the vendored htmx that src/web.rs pulls in with include_str!,
+# so leaving it out breaks the build rather than just the page.
+COPY static ./static
 COPY src ./src
 ENV CC_x86_64_unknown_linux_musl=musl-gcc
 RUN cargo build --release --locked --target x86_64-unknown-linux-musl
