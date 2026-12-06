@@ -6,9 +6,9 @@
 
 use crate::core::{Extracted, Extractor, FetchedPage, SelectorOverrides, DEFAULT_REMOVE_SELECTORS};
 use crate::dates;
-use dom_smoothie::dom_query;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use dom_smoothie::dom_query;
 use scraper::{ElementRef, Html, Selector};
 use url::Url;
 
@@ -227,7 +227,7 @@ fn absolutize(html: &str, base: &Url) -> String {
                     img.attr("srcset").and_then(|v| {
                         v.split(',')
                             .next()
-                            .and_then(|first| first.trim().split_whitespace().next())
+                            .and_then(|first| first.split_whitespace().next())
                             .map(|s| s.to_string())
                     })
                 });
