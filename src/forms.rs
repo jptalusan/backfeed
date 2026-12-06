@@ -98,9 +98,12 @@ impl SourceForm {
             crawl_budget_min: None,
             path_prefix: opt(&self.path_prefix),
             page_param: opt(&self.page_param),
-            // The checkbox is only absent on a real submit, so a blank field
-            // from the preview call keeps the safe default.
-            obey_robots: self.obey_robots.is_none() || checked(&self.obey_robots),
+            // A select always sends a value, so an absent field means the
+            // caller never offered the choice and robots stays on.
+            obey_robots: match opt(&self.obey_robots).as_deref() {
+                None => true,
+                Some(v) => matches!(v, "on" | "true" | "1" | "yes"),
+            },
             rate_limit_ms: match opt(&self.rate_limit_ms) {
                 None => None,
                 Some(v) => Some(
@@ -284,15 +287,32 @@ mod tests {
     }
 
     #[test]
-    fn an_unchecked_box_turns_the_setting_off() {
-        // A real submit sends the other fields, so robots is genuinely off here.
+    fn robots_can_actually_be_turned_off() {
+        // The form sends a select, so "off" arrives as a real value. An earlier
+        // checkbox sent nothing when unchecked, which left the option dead.
+        let off = SourceForm {
+            obey_robots: Some("off".into()),
+            ..form()
+        };
+        assert!(!off.to_spec(&[]).unwrap().discovery.obey_robots);
+
+        let on = SourceForm {
+            obey_robots: Some("on".into()),
+            ..form()
+        };
+        assert!(on.to_spec(&[]).unwrap().discovery.obey_robots);
+
+        // A caller that never offered the choice keeps the safe default.
+        assert!(form().to_spec(&[]).unwrap().discovery.obey_robots);
+    }
+
+    #[test]
+    fn an_unchecked_catch_up_box_stays_off() {
         let f = SourceForm {
-            obey_robots: Some(String::new()),
             catch_up: Some("on".into()),
             ..form()
         };
-        let spec = f.to_spec(&[]).unwrap();
-        assert!(!spec.discovery.obey_robots);
-        assert!(spec.backfill.catch_up);
+        assert!(f.to_spec(&[]).unwrap().backfill.catch_up);
+        assert!(!form().to_spec(&[]).unwrap().backfill.catch_up);
     }
 }

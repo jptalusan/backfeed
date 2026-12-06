@@ -6,7 +6,7 @@
 use crate::core::*;
 use crate::store::{Source, Store};
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
+use chrono::{DateTime, Datelike, Days, Duration, NaiveTime, TimeZone, Utc, Weekday};
 use chrono_tz::Tz;
 
 /// The most recent time the schedule fired at or before `now`.
@@ -17,8 +17,8 @@ fn last_fire(now: DateTime<Utc>, tz: Tz, schedule: Schedule) -> Option<DateTime<
             let time = schedule.time_of_day()?;
             let local = now.with_timezone(&tz);
             // Walk back day by day until a fire time is at or before now.
-            for back in 0..8 {
-                let date = (local - Duration::days(back)).date_naive();
+            for back in 0..8u64 {
+                let date = local.date_naive() - Days::new(back);
                 if matches!(schedule, Schedule::WeekdaysAt { .. })
                     && matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
                 {
@@ -62,8 +62,8 @@ fn missed_fires(
             let local_now = now.with_timezone(&tz);
             let mut fires = 0usize;
             // A year of days is plenty, and it bounds the walk.
-            for back in 0..366 {
-                let date = (local_now - Duration::days(back)).date_naive();
+            for back in 0..366u64 {
+                let date = local_now.date_naive() - Days::new(back);
                 if matches!(schedule, Schedule::WeekdaysAt { .. })
                     && matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
                 {
@@ -400,6 +400,33 @@ mod tests {
             "2026-06-10T12:00:00Z",
         );
         assert_eq!(p.pick(&queue(40), &caught_up).len(), 2);
+    }
+
+    #[test]
+    fn a_dst_change_neither_skips_nor_repeats_a_day() {
+        // US Central springs forward 8 Mar 2026 and falls back 1 Nov 2026.
+        // Counting with absolute 24 hour steps skipped or doubled a date, so
+        // these windows are counted off the calendar instead.
+        let daily = Schedule::DailyAt { hour: 7, minute: 0 };
+        let tz = chicago();
+
+        // Four fire times in (6 Mar 07:00, 10 Mar 07:00]: 7, 8, 9 and 10 March.
+        let fires = missed_fires(
+            at("2026-03-10T12:00:00Z"),
+            tz,
+            daily,
+            Some(at("2026-03-06T13:00:00Z")),
+        );
+        assert_eq!(fires, 4, "spring forward");
+
+        // Four fire times in (30 Oct 07:00, 3 Nov 07:00]: 31 Oct, 1, 2 and 3 Nov.
+        let fires = missed_fires(
+            at("2026-11-03T13:00:00Z"),
+            tz,
+            daily,
+            Some(at("2026-10-30T12:00:00Z")),
+        );
+        assert_eq!(fires, 4, "fall back");
     }
 
     #[test]

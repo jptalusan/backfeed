@@ -146,6 +146,9 @@ async fn extract_one(
     req: &PreviewRequest,
     c: &Candidate,
 ) -> Result<PreviewArticle> {
+    if req.discovery.obey_robots && !fetcher.robots_allows(&c.url).await {
+        anyhow::bail!("robots.txt disallows this page, so a real crawl would skip it");
+    }
     let interval = req.discovery.rate_limit_ms.map(Duration::from_millis);
     let page = fetcher
         .get_text(&c.url, interval, |head| {

@@ -105,6 +105,32 @@ fn base64_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// True when a state-changing form post came from this server's own pages.
+/// A browser sends `Origin` on cross-site posts and attaches cached basic-auth
+/// credentials, so without this a drive-by page could reset a source.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && *v != "null")
+    else {
+        // curl and the seed path send no Origin, and neither does a same-origin
+        // GET turned into a post by a plain HTML form in older browsers.
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    origin
+        .split_once("://")
+        .map(|(_, rest)| rest == host)
+        .unwrap_or(false)
+}
+
+fn forbidden_origin() -> Response {
+    (StatusCode::FORBIDDEN, "this request came from another site").into_response()
+}
+
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -245,6 +271,47 @@ async fn api_sources(State(app): State<Arc<App>>, headers: HeaderMap) -> Respons
     Json(out).into_response()
 }
 
+/// Checks what the JSON paths would otherwise write straight through. The form
+/// path already cleans these in `SourceForm::to_spec`, so this closes the gap
+/// for `POST /api/sources` and `PATCH /api/sources/{id}`.
+fn validate_spec(spec: &mut SourceSpec, taken: &[String]) -> Result<(), String> {
+    anyhow_url(&spec.url)?;
+
+    spec.name = spec.name.trim().to_string();
+    if spec.name.is_empty() {
+        return Err("a name is required".into());
+    }
+
+    // A slug is in the feed URL, so it is cleaned and never left empty.
+    let cleaned = crate::slug::slugify(&spec.slug);
+    spec.slug = if cleaned.is_empty() {
+        crate::slug::generate(&spec.name, taken)
+    } else {
+        cleaned
+    };
+
+    if let Some(tz) = &spec.timezone {
+        if !tz.trim().is_empty() && tz.parse::<chrono_tz::Tz>().is_err() {
+            return Err(format!(
+                "`{tz}` is not a timezone name like America/Chicago"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A source URL is http or https. Anything else cannot be crawled.
+fn anyhow_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw.trim()).map_err(|e| format!("`{raw}` is not a URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "a source URL is http or https, not `{}`",
+            url.scheme()
+        ));
+    }
+    Ok(url)
+}
+
 /// Resolves a source's discovery kind, detecting it when the caller said `auto`.
 async fn kind_for(app: &App, spec: &SourceSpec) -> Result<DiscoveryKind, String> {
     match &spec.discovery_kind {
@@ -252,7 +319,7 @@ async fn kind_for(app: &App, spec: &SourceSpec) -> Result<DiscoveryKind, String>
             DiscoveryKind::parse(k).map_err(|e| e.to_string())
         }
         _ => {
-            let url = url::Url::parse(&spec.url).map_err(|e| format!("bad URL: {e}"))?;
+            let url = anyhow_url(&spec.url)?;
             Ok(crate::discover::detect(&app.fetcher, &url).await)
         }
     }
@@ -260,7 +327,7 @@ async fn kind_for(app: &App, spec: &SourceSpec) -> Result<DiscoveryKind, String>
 
 /// Creates the source and queues its first crawl.
 async fn create_source(app: &App, spec: &SourceSpec) -> Result<i64, String> {
-    let url = url::Url::parse(&spec.url).map_err(|e| format!("bad URL: {e}"))?;
+    let url = anyhow_url(&spec.url)?;
     if app
         .store
         .source_by_slug(&spec.slug)
@@ -319,9 +386,13 @@ async fn api_create(
     if !authorized(&app, &headers) {
         return unauthorized();
     }
-    if spec.slug.trim().is_empty() {
-        let taken = app.store.slugs().await.unwrap_or_default();
-        spec.slug = crate::slug::generate(&spec.name, &taken);
+    let taken = app.store.slugs().await.unwrap_or_default();
+    if let Err(e) = validate_spec(&mut spec, &taken) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
     }
     match create_source(&app, &spec).await {
         Ok(id) => (
@@ -352,7 +423,7 @@ async fn api_patch(
     State(app): State<Arc<App>>,
     Path(id): Path<i64>,
     headers: HeaderMap,
-    Json(spec): Json<SourceSpec>,
+    Json(mut spec): Json<SourceSpec>,
 ) -> Response {
     if !authorized(&app, &headers) {
         return unauthorized();
@@ -360,6 +431,21 @@ async fn api_patch(
     let Ok(Some(existing)) = app.store.source(id).await else {
         return (StatusCode::NOT_FOUND, "no such source").into_response();
     };
+    let taken: Vec<String> = app
+        .store
+        .slugs()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s != &existing.slug)
+        .collect();
+    if let Err(e) = validate_spec(&mut spec, &taken) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
     // A slug collision with a different source would break that source's feed.
     if spec.slug != existing.slug {
         if let Ok(Some(other)) = app.store.source_by_slug(&spec.slug).await {
@@ -659,6 +745,9 @@ async fn ui_create(
     if !authorized(&app, &headers) {
         return unauthorized();
     }
+    if !same_origin(&headers) {
+        return forbidden_origin();
+    }
     let taken = app.store.slugs().await.unwrap_or_default();
     let spec = match form.to_spec(&taken) {
         Ok(s) => s,
@@ -694,6 +783,9 @@ async fn ui_action(
 ) -> Response {
     if !authorized(&app, &headers) {
         return unauthorized();
+    }
+    if !same_origin(&headers) {
+        return forbidden_origin();
     }
     let response = run_action(&app, id, &action).await;
     match response {
@@ -762,7 +854,12 @@ const ADD_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="u
       <textarea name="allowed_domains" rows="2"></textarea></label>
     <label>title_exclude <span class="meta">drop titles containing these</span>
       <textarea name="title_exclude" rows="2"></textarea></label>
-    <label class="row"><input type="checkbox" name="obey_robots" checked> obey robots.txt</label>
+    <label>obey robots.txt
+      <select name="obey_robots">
+        <option value="on">yes</option>
+        <option value="off">no, and I know what that means</option>
+      </select>
+    </label>
   </details>
 
   <div class="card">

@@ -48,6 +48,10 @@ Set `path_prefix` to the path the articles share. A sitemap lists index and tag 
 
 `data/sources.toml` still works and is read on every start, which is how a fresh container gets its first source. Copy `sources.example.toml` to start from. The SQLite file goes under `./data` and run logs under `./log`, and both are gitignored. `BACKFEED_DATA_DIR` moves the data directory, and the other environment variables are in the Deployment section of the spec.
 
+## Reaching it
+
+There is no password by default, so anyone who can reach the port can add a source, and the preview will fetch any URL the server can reach on their behalf. Keep it on the LAN, and set `BACKFEED_ADMIN_PASSWORD` to put the UI and the API behind HTTP basic auth. Feeds stay open either way so FreshRSS can poll them.
+
 ## Conventions
 
 [CLAUDE.md](CLAUDE.md) carries the agent instructions for this repo. Commits pass a gitleaks pre-commit hook, so run `pre-commit install` once after cloning.
