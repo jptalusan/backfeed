@@ -1,11 +1,12 @@
 # Copy this to $BACKFEED_DATA_DIR/sources.toml. Phase 1 has no add-source UI,
 # so this file is how a source gets in. It is re-read on every start, and a
-# slug that already exists has its settings updated in place.
+# slug that already exists has its settings updated in place. Add as many
+# [[source]] blocks as you like, for any site, then restart to pick them up.
 
 [[source]]
 slug = "mtg-story"
 name = "MTG Story Archive"
-url = "https://magic.wizards.com/en/story"
+url = "https://magic.wizards.com/en/news/magic-story"
 # Leave discovery_kind out to let Backfeed pick sitemap, then listing.
 discovery_kind = "sitemap"
 
@@ -13,8 +14,11 @@ discovery_kind = "sitemap"
 max_articles = 5000
 max_pages = 500
 obey_robots = true
-# Keep only URLs under this path. Defaults to the source URL's path.
-path_prefix = "/en/story"
+# Set this. A sitemap lists section index and tag pages next to the articles,
+# and without a prefix those come through as articles with a few hundred words
+# of links in them. Check the article URLs on the site and use their shared
+# path. It defaults to the source URL's path.
+path_prefix = "/en/news/magic-story"
 
 [source.selectors]
 # Set content_selector once you know the article container, which beats the
