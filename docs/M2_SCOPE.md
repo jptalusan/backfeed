@@ -1,4 +1,4 @@
-# M2 scope, first pass
+# M2 scope, first pass (built)
 
 A cut of M2 from [SPEC.md](SPEC.md), agreed 6 Dec 2026. The goal is to stop editing `sources.toml` and restarting the process to add a site. The rest of M2, the source detail page and the settings page, comes later.
 
@@ -28,4 +28,8 @@ A new archive source can be added from a phone browser in under two minutes with
 
 ## Known M1 loose end to fold in
 
-`catch_up` is read from settings and never acted on. The spec wants every missed batch released when it is on, and one batch when it is off, which is the current behaviour either way.
+Done. `catch_up` is honored, and `LaneState` carries the tick's clock so a policy never reads the wall clock itself.
+
+## Still open after this pass
+
+`finish_by` and `crawl_budget_min` are read from settings and never acted on. Both are M3 items in [SPEC.md](SPEC.md), and both default to none, so nothing misbehaves until someone sets them.

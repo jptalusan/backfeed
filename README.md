@@ -8,12 +8,13 @@ Runs as a single binary with an embedded SQLite database, deployed as a Docker s
 
 M1 works end to end against the live MTG story archive. [docs/SPEC.md](docs/SPEC.md) holds the full system spec and the milestone list.
 
-- M1 done: sitemap and listing discovery, extraction, content filters, `pdf_mode`, both release lanes, the ticker, `/feeds/{slug}.xml`, OPML, retries with backoff, auto-pause, ETag and 304, guid epochs, the Dockerfile and the GHCR workflow. Sources come from a seed TOML file, and a read-only dashboard lists them.
-- M2 next: the add-source wizard with live preview, the Source detail tabs, and the settings page.
-- M3: a backup download and the optional Wayback discoverer are the remaining items.
+- M1 done: sitemap and listing discovery, extraction, content filters, `pdf_mode`, both release lanes, the ticker, `/feeds/{slug}.xml`, OPML, retries with backoff, auto-pause, ETag and 304, guid epochs, `catch_up`, the Dockerfile and the GHCR workflow.
+- M2 first pass done: a source is added from the browser with a live preview and no file edit, the dashboard has pause, resume, release now, re-crawl and reset buttons, and the API answers `POST /api/preview`, `POST /api/sources` and `GET` / `PATCH` / `DELETE` on a source. The seed TOML file still works.
+- M2 remaining: the source detail page with the Queue, Released, Filtered and Failed tabs, the article row actions, and the settings page with the editable domain blocklist.
+- M3: `finish_by`, `crawl_budget_min`, a backup download, and the optional Wayback discoverer.
 - M4: Phase 2 link feeds for RSS/Atom and Hacker News.
 
-Two spec deviations, both reversible. The code is one crate with a module per spec crate rather than a Cargo workspace, which keeps the build fast and leaves the same seams. The UI is a read-only dashboard built from a string template rather than askama and htmx, which arrives with the wizard in M2.
+Two spec deviations, both reversible. The code is one crate with a module per spec crate rather than a Cargo workspace, which keeps the build fast and leaves the same seams. The pages are hand-rolled string templates with htmx rather than askama with htmx, so there is one rendering approach while the page count is small.
 
 ## Layout
 
@@ -29,17 +30,23 @@ One crate, one module per crate the spec names.
 | [src/discover/](src/discover/) | The discoverer registry, sitemap and listing |
 | [src/release.rs](src/release.rs) | The two lane policies and the ticker |
 | [src/feed.rs](src/feed.rs) | The RSS and OPML writers |
-| [src/web.rs](src/web.rs) | axum routes, the dashboard, the JSON API |
+| [src/web.rs](src/web.rs) | axum routes, the dashboard, the add page, the JSON API |
+| [src/preview.rs](src/preview.rs) | The dry run behind the add page, which saves nothing |
+| [src/forms.rs](src/forms.rs) | Maps the add form's flat fields onto the settings structs |
+| [src/slug.rs](src/slug.rs) | Slug generation, since a slug is in the feed URL |
 | [src/worker.rs](src/worker.rs) | The job runner |
 
 ## Local use
 
 ```
-cp sources.example.toml data/sources.toml   # edit it, then
 cargo run
 ```
 
-The seed file is how a source gets in until the wizard lands. The SQLite file goes under `./data` and run logs under `./log`. Both are gitignored. `BACKFEED_DATA_DIR` moves the data directory, and the other environment variables are in the Deployment section of the spec.
+Then open http://127.0.0.1:8080 and press Add a source. Paste a site section URL, press Preview to see the strategy it found, the first ten articles and one rendered article, then save.
+
+Set `path_prefix` to the path the articles share. A sitemap lists index and tag pages beside the articles, and without a prefix those arrive as articles full of links.
+
+`data/sources.toml` still works and is read on every start, which is how a fresh container gets its first source. Copy `sources.example.toml` to start from. The SQLite file goes under `./data` and run logs under `./log`, and both are gitignored. `BACKFEED_DATA_DIR` moves the data directory, and the other environment variables are in the Deployment section of the spec.
 
 ## Conventions
 
