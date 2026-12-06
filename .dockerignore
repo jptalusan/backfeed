@@ -1,0 +1,11 @@
+.git
+.github
+target
+data
+log
+docs
+.env
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

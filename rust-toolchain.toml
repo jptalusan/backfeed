@@ -1,0 +1,5 @@
+# Pinned for this directory only, so the global `stable` toolchain is untouched.
+# sqlx 0.9 needs 1.94 or newer.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

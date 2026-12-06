@@ -1,0 +1,41 @@
+# Copy this to $BACKFEED_DATA_DIR/sources.toml. Phase 1 has no add-source UI,
+# so this file is how a source gets in. It is re-read on every start, and a
+# slug that already exists has its settings updated in place.
+
+[[source]]
+slug = "mtg-story"
+name = "MTG Story Archive"
+url = "https://magic.wizards.com/en/story"
+# Leave discovery_kind out to let Backfeed pick sitemap, then listing.
+discovery_kind = "sitemap"
+
+[source.discovery]
+max_articles = 5000
+max_pages = 500
+obey_robots = true
+# Keep only URLs under this path. Defaults to the source URL's path.
+path_prefix = "/en/story"
+
+[source.selectors]
+# Set content_selector once you know the article container, which beats the
+# density guess. Everything here is optional.
+# content_selector = "article .article-content"
+remove_selectors = []
+
+[source.filters]
+min_words = 250
+pdf_mode = "link"
+blocked_domains = []
+allowed_domains = []
+title_exclude = []
+
+[source.backfill]
+mode = "full"              # none | recent | full
+items_per_release = 1
+schedule = "daily 07:00"   # daily HH:MM | weekdays HH:MM | every Nh
+order = "oldest_first"     # oldest_first | newest_first | random | series_then_date
+
+[source.fresh]
+new_items = "immediate"    # immediate | digest | append | ignore
+digest_time = "07:00"
+digest_size = 10

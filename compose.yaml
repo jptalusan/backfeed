@@ -1,0 +1,18 @@
+services:
+  backfeed:
+    image: ghcr.io/jptalusan/backfeed:latest
+    container_name: backfeed
+    restart: unless-stopped
+    ports:
+      - "8095:8080"          # UI from the LAN
+    volumes:
+      - /mnt/<pool>/apps/backfeed:/data
+    environment:
+      - TZ=America/Chicago
+      - BACKFEED_BASE_URL=http://backfeed:8080
+      - BACKFEED_ADMIN_PASSWORD=        # optional, turns on basic auth
+      - RUST_LOG=info
+    networks: [freshrss_net]
+networks:
+  freshrss_net:
+    external: true           # the network the FreshRSS stack already uses
